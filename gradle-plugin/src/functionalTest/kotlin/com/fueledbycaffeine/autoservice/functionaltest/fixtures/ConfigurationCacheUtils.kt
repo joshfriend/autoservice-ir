@@ -6,13 +6,13 @@ import com.squareup.moshi.adapter
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import org.gradle.testkit.runner.BuildResult
 import java.net.URI
-import kotlin.io.path.readLines
+import kotlin.io.path.readText
 import kotlin.io.path.toPath
 
 private val CC_INVALIDATION_REASON = "configuration cache cannot be reused because (.*)".toRegex()
 private val CC_REPORT_REGEX = "See the complete report at (.*)".toRegex()
-private val BEGIN_CC_REPORT_JSON = "// begin-report-data"
-private val END_CC_REPORT_JSON = "// end-report-data"
+private const val BEGIN_CC_REPORT_JSON = "// begin-report-data"
+private const val END_CC_REPORT_JSON = "// end-report-data"
 
 // Things to ignore in CC reports that only happen in github actions because of the init scripts being added
 // https://github.com/gradle/actions/tree/v4.4.0/sources/src/resources/init-scripts
@@ -60,6 +60,8 @@ data class CCReport(
   val inputs: List<CCDiagnostic.Input> get() = diagnostics.map { it.input }.distinct()
 }
 
+private data class CCReportSummary(val totalProblemCount: Int)
+
 data class CCDiagnostic(
   val trace: List<Trace>,
   @Json(name = "input")
@@ -68,6 +70,7 @@ data class CCDiagnostic(
   data class Trace(
     val kind: String,
     val location: String = "unknown",
+    val type: String? = null,
   )
 
   data class InputInternal(
@@ -107,28 +110,48 @@ fun BuildResult.ccReport(): CCReport = readConfigurationCacheReport(output.lines
 private fun readConfigurationCacheReport(logLines: List<String>): CCReport {
   val match = logLines.firstNotNullOf { CC_REPORT_REGEX.find(it, 0) }
   val (reportUrl) = match.destructured
-  val reportPath = URI.create(reportUrl).toPath()
-
-  val ccInputsJson = reportPath.readLines().run {
-    get(indexOf(BEGIN_CC_REPORT_JSON) + 1)
-  }
+  val html = URI.create(reportUrl).toPath().readText()
 
   val moshi = Moshi.Builder()
     .addLast(KotlinJsonAdapterFactory())
     .build()
 
-  val adapter = moshi.adapter<CCReport>()
-
-  val report = adapter.fromJson(ccInputsJson)!!
+  val report =
+    if (BEGIN_CC_REPORT_JSON in html) {
+      moshi.adapter<CCReport>().fromJson(html.reportSection(BEGIN_CC_REPORT_JSON, END_CC_REPORT_JSON))!!
+    } else {
+      // Newer Gradle reports embed diagnostics and summary in separate JSON script elements.
+      val diagnostics = moshi.adapter<List<CCDiagnostic>>().fromJson(html.jsonScript("diagnostics"))!!
+      val summary = moshi.adapter<CCReportSummary>().fromJson(html.jsonScript("configuration-cache-summary"))!!
+      CCReport(diagnostics, summary.totalProblemCount)
+    }
 
   return report.copy(
     diagnostics = report.diagnostics
+      .filterNot { diagnostic ->
+        diagnostic.trace.any {
+          it.location == "plugin class 'org.jetbrains.kotlin.gradle.plugin.BuildMetricsPlugin'" ||
+            it.type == "org.jetbrains.kotlin.gradle.fus.internal.CiUtilKt"
+        }
+      }
       .filter { it.input.name !in GITHUB_ACTIONS_STUFF }
       .filter { it.input.name !in DEVELOCITY_PLUGIN_STUFF }
       .filter { !it.input.name.startsWith("kotlin.") }
       .filter { !it.input.name.startsWith("org.jetbrains.kotlin.") }
       .filter { it.input.name !in KOTLIN_GRADLE_PLUGIN_STUFF }
   )
+}
+
+private fun String.jsonScript(id: String): String =
+  reportSection("""<script type="application/json" id="$id">""", "</script>")
+
+private fun String.reportSection(start: String, end: String): String {
+  val startIndex = indexOf(start)
+  check(startIndex >= 0) { "Missing configuration cache report section: $start" }
+  val dataStart = startIndex + start.length
+  val endIndex = indexOf(end, startIndex = dataStart)
+  check(endIndex >= 0) { "Unterminated configuration cache report section: $start" }
+  return substring(dataStart, endIndex)
 }
 
 val BuildResult.configurationCacheReused: Boolean get() {
