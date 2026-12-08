@@ -26,11 +26,15 @@ sourceSets {
   named("testFixtures") {
     val versionSpecificDir =
       when {
+        isAtLeastKotlinVersion(2, 5, 0) -> "kotlin-2.5.0"
         isAtLeastKotlinVersion(2, 4, 0) -> "kotlin-2.4.0"
         isAtLeastKotlinVersion(2, 3, 20) -> "kotlin-2.3.20"
         else -> "kotlin-pre-2.3.20"
       }
     kotlin.srcDir("src/testFixtures/$versionSpecificDir")
+    if (isAtLeastKotlinVersion(2, 4, 0)) {
+      kotlin.srcDir("src/testFixtures/kotlin-2.4.0-and-later")
+    }
   }
 }
 
